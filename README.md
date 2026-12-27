@@ -128,7 +128,7 @@ GitHub: https://github.com/ajitkr2304
 
 ## Project Purpose
 
-TTomato Live is a FastAPI-based food delivery backend for order management and rider dispatch.
+Tomato Live is a FastAPI-based food delivery backend for order management and rider dispatch.
 
 It supports rider assignment, location updates, real-time order tracking using SSE, and secure payment webhook processing.
 
