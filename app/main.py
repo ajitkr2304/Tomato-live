@@ -1,11 +1,24 @@
-
 import os
+import math
+import json
+import hmac
+import hashlib
+import asyncio
+import time
 from datetime import datetime, timedelta, timezone
+from sqlalchemy.exc import IntegrityError
 
-from fastapi import FastAPI, Depends, HTTPException, Header
+from fastapi import (
+    FastAPI,
+    Depends,
+    HTTPException,
+    Header,
+    Request
+)
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from passlib.context import CryptContext
-from jose import jwt
+from jose import jwt, JWTError
 
 from app.database import engine, Base, get_db
 from app import models
@@ -16,22 +29,55 @@ from app.schemas import (
     CustomerResponse,
     TokenResponse,
     RestaurantCreate,
+    RestaurantLogin,
     RestaurantResponse,
     RiderCreate,
+    RiderLogin,
     RiderResponse,
+    RiderLocationUpdate,
     OrderCreate,
     OrderResponse,
     OrderStatusUpdate,
-    RiderLocationUpdate
+    AdminLogin,
+    PaymentWebhookRequest
 )
 
+
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
 
 app = FastAPI(
     title="Tomato Live API",
-    description="Food Order Dispatch and Live Tracking Backend",
-    version="1.3.0"
+    description="Food Delivery Dispatch and Live Tracking Backend",
+    version="1.0.0"
 )
 
+Base.metadata.create_all(bind=engine)
+
+SECRET_KEY = os.getenv("SECRET_KEY")
+
+if not SECRET_KEY:
+    SECRET_KEY = "development-secret-change-before-deployment"
+
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 30
+
+PAYMENT_WEBHOOK_SECRET = os.getenv(
+    "PAYMENT_WEBHOOK_SECRET",
+    "whsec_aiopen_r2_test"
+)
+
+ENABLE_EVAL_HOOKS = (
+    os.getenv("ENABLE_EVAL_HOOKS", "false").lower() == "true"
+)
+
+ADMIN_EMAIL = os.getenv(
+    "ADMIN_EMAIL",
+    "admin@tomatolive.com"
+)
+
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 
 pwd_context = CryptContext(
     schemes=["bcrypt"],
@@ -39,297 +85,655 @@ pwd_context = CryptContext(
 )
 
 
-# JWT Configuration
-SECRET_KEY = os.getenv("SECRET_KEY")
+# --------------------------------------------------
+# HELPERS
+# --------------------------------------------------
 
-if not SECRET_KEY:
-    raise RuntimeError(
-        "SECRET_KEY environment variable is not set"
-    )
-
-ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 30
+def utc_now():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-# Create Database Tables
-@app.on_event("startup")
-def create_tables():
-    Base.metadata.create_all(bind=engine)
+def hash_password(password: str):
+    return pwd_context.hash(password)
 
 
-# Helper: Calculate Rider Online Status
-def calculate_rider_status(rider):
-    if rider.last_location_update is None:
-        return "OFFLINE"
-
-    last_update = rider.last_location_update
-
-    if last_update.tzinfo is None:
-        last_update = last_update.replace(
-            tzinfo=timezone.utc
-        )
-
-    difference = (
-        datetime.now(timezone.utc) - last_update
-    ).total_seconds()
-
-    return "ONLINE" if 0 <= difference <= 60 else "OFFLINE"
+def verify_password(password: str, hashed_password: str):
+    return pwd_context.verify(password, hashed_password)
 
 
-# Home
-@app.get("/")
-def home():
-    return {
-        "message": "Welcome to Tomato Live Backend",
-        "status": "Running"
-    }
-
-
-# Health
-@app.get("/health")
-def health():
-    return {"status": "healthy"}
-
-
-# Database Check
-@app.get("/database-check")
-def database_check():
-    return {
-        "database": "connected",
-        "tables": list(Base.metadata.tables.keys())
-    }
-
-
-# Customer Registration
-@app.post(
-    "/api/customers/register",
-    response_model=CustomerResponse
-)
-def register_customer(
-    customer: CustomerCreate,
-    db: Session = Depends(get_db)
-):
-    existing = db.query(models.Customer).filter(
-        models.Customer.email == customer.email
-    ).first()
-
-    if existing:
-        raise HTTPException(
-            status_code=400,
-            detail="Email already registered"
-        )
-
-    new_customer = models.Customer(
-        name=customer.name,
-        email=customer.email,
-        password=pwd_context.hash(customer.password)
-    )
-
-    db.add(new_customer)
-    db.commit()
-    db.refresh(new_customer)
-
-    return new_customer
-
-
-# JWT Token
-def create_access_token(data: dict):
-    to_encode = data.copy()
-
+def create_access_token(user_id, role):
     expire = datetime.now(timezone.utc) + timedelta(
         minutes=ACCESS_TOKEN_EXPIRE_MINUTES
     )
 
-    to_encode.update({"exp": expire})
+    payload = {
+        "sub": str(user_id),
+        "role": role,
+        "exp": expire
+    }
 
-    return jwt.encode(
-        to_encode,
-        SECRET_KEY,
-        algorithm=ALGORITHM
-    )
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
-# Customer Login
-@app.post(
-    "/api/customers/login",
-    response_model=TokenResponse
-)
-def login_customer(
-    customer: CustomerLogin,
-    db: Session = Depends(get_db)
-):
-    existing = db.query(models.Customer).filter(
-        models.Customer.email == customer.email
-    ).first()
+def authenticate_user(db, email, password, model, role):
+    user = db.query(model).filter(model.email == email).first()
 
-    if not existing or not pwd_context.verify(
-        customer.password,
-        existing.password
-    ):
+    if not user or not verify_password(password, user.password):
         raise HTTPException(
             status_code=401,
             detail="Invalid email or password"
         )
 
-    token = create_access_token({
-        "sub": str(existing.id),
-        "role": "customer"
-    })
-
     return {
-        "access_token": token,
+        "access_token": create_access_token(user.id, role),
         "token_type": "bearer"
     }
 
 
-# Create Restaurant
-@app.post(
-    "/api/restaurants",
-    response_model=RestaurantResponse
-)
-def create_restaurant(
-    restaurant: RestaurantCreate,
+def get_current_user(
+    authorization: str = Header(None),
     db: Session = Depends(get_db)
 ):
-    new_restaurant = models.Restaurant(
-        name=restaurant.name
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication token required"
+        )
+
+    token = authorization.split(" ", 1)[1]
+
+    try:
+        payload = jwt.decode(
+            token,
+            SECRET_KEY,
+            algorithms=[ALGORITHM]
+        )
+
+        user_id = payload.get("sub")
+        role = payload.get("role")
+
+        if not user_id or not role:
+            raise HTTPException(401, "Invalid token")
+
+        if role == "admin":
+            return {
+                "id": "admin",
+                "role": "admin",
+                "user": None
+            }
+
+        model_map = {
+            "customer": models.Customer,
+            "restaurant": models.Restaurant,
+            "rider": models.Rider
+        }
+
+        model = model_map.get(role)
+
+        if not model:
+            raise HTTPException(401, "Invalid user role")
+
+        user = db.query(model).filter(
+            model.id == int(user_id)
+        ).first()
+
+        if not user:
+            raise HTTPException(401, "User not found")
+
+        return {
+            "id": user.id,
+            "role": role,
+            "user": user
+        }
+
+    except (JWTError, ValueError):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired token"
+        )
+
+
+def require_role(*roles):
+    def role_checker(
+        current_user=Depends(get_current_user)
+    ):
+        if current_user["role"] not in roles:
+            raise HTTPException(
+                status_code=403,
+                detail="Permission denied"
+            )
+
+        return current_user
+
+    return role_checker
+
+
+def check_order_access(order, current_user):
+    role = current_user["role"]
+    user_id = current_user["id"]
+
+    if role == "admin":
+        return True
+
+    if role == "customer" and order.customer_id == user_id:
+        return True
+
+    if role == "restaurant" and order.restaurant_id == user_id:
+        return True
+
+    if role == "rider" and order.rider_id == user_id:
+        return True
+
+    raise HTTPException(
+        status_code=403,
+        detail="You cannot access this order"
     )
 
-    db.add(new_restaurant)
+
+def calculate_distance(lat1, lon1, lat2, lon2):
+    radius = 6371
+
+    lat1 = math.radians(lat1)
+    lon1 = math.radians(lon1)
+    lat2 = math.radians(lat2)
+    lon2 = math.radians(lon2)
+
+    dlat = lat2 - lat1
+    dlon = lon2 - lon1
+
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(lat1)
+        * math.cos(lat2)
+        * math.sin(dlon / 2) ** 2
+    )
+
+    return radius * 2 * math.atan2(
+        math.sqrt(a),
+        math.sqrt(1 - a)
+    )
+
+
+# --------------------------------------------------
+# HEALTH CHECK
+# --------------------------------------------------
+
+@app.get("/")
+def home():
+    return {
+        "message": "Welcome to Tomato Live API",
+        "status": "running",
+        "docs": "/docs"
+    }
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "healthy",
+        "service": "Tomato Live"
+    }
+
+
+@app.get("/database-check")
+def database_check(db: Session = Depends(get_db)):
+    try:
+        db.execute(
+            __import__("sqlalchemy").text("SELECT 1")
+        )
+
+        return {
+            "database": "connected",
+            "status": "healthy",
+            "tables": [
+                "customers",
+                "restaurants",
+                "riders",
+                "orders",
+                "rider_offers",
+                "payment_events"
+            ]
+        }
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail=str(error)
+        )
+
+
+# --------------------------------------------------
+# CUSTOMER AUTHENTICATION
+# --------------------------------------------------
+
+@app.post(
+    "/api/customers/register",
+    response_model=CustomerResponse
+)
+def register_customer(
+    data: CustomerCreate,
+    db: Session = Depends(get_db)
+):
+    existing = db.query(models.Customer).filter(
+        models.Customer.email == data.email
+    ).first()
+
+    if existing:
+        raise HTTPException(
+            status_code=400,
+            detail="Customer already exists"
+        )
+
+    customer = models.Customer(
+        name=data.name,
+        email=data.email,
+        password=hash_password(data.password)
+    )
+
+    db.add(customer)
     db.commit()
-    db.refresh(new_restaurant)
+    db.refresh(customer)
 
-    return new_restaurant
+    return customer
 
 
-# Get Restaurants
+@app.post(
+    "/api/customers/login",
+    response_model=TokenResponse
+)
+def login_customer(
+    data: CustomerLogin,
+    db: Session = Depends(get_db)
+):
+    return authenticate_user(
+        db,
+        data.email,
+        data.password,
+        models.Customer,
+        "customer"
+    )
+
+
+# --------------------------------------------------
+# RESTAURANT AUTHENTICATION
+# --------------------------------------------------
+
+@app.post(
+    "/api/restaurants/register",
+    response_model=RestaurantResponse
+)
+def register_restaurant(
+    data: RestaurantCreate,
+    db: Session = Depends(get_db)
+):
+    existing = db.query(models.Restaurant).filter(
+        models.Restaurant.email == data.email
+    ).first()
+
+    if existing:
+        raise HTTPException(
+            status_code=400,
+            detail="Restaurant already exists"
+        )
+
+    restaurant = models.Restaurant(
+        name=data.name,
+        email=data.email,
+        password=hash_password(data.password)
+    )
+
+    db.add(restaurant)
+    db.commit()
+    db.refresh(restaurant)
+
+    return restaurant
+
+
+@app.post(
+    "/api/restaurants/login",
+    response_model=TokenResponse
+)
+def login_restaurant(
+    data: RestaurantLogin,
+    db: Session = Depends(get_db)
+):
+    return authenticate_user(
+        db,
+        data.email,
+        data.password,
+        models.Restaurant,
+        "restaurant"
+    )
+
+
 @app.get(
     "/api/restaurants",
     response_model=list[RestaurantResponse]
 )
-def get_restaurants(
-    db: Session = Depends(get_db)
-):
+def list_restaurants(db: Session = Depends(get_db)):
     return db.query(models.Restaurant).all()
 
 
-# Create Rider
+# --------------------------------------------------
+# RIDER AUTHENTICATION
+# --------------------------------------------------
+
 @app.post(
-    "/api/riders",
+    "/api/riders/register",
     response_model=RiderResponse
 )
-def create_rider(
-    rider: RiderCreate,
+def register_rider(
+    data: RiderCreate,
     db: Session = Depends(get_db)
 ):
-    new_rider = models.Rider(
-        name=rider.name,
-        capacity=rider.capacity
+    existing = db.query(models.Rider).filter(
+        models.Rider.email == data.email
+    ).first()
+
+    if existing:
+        raise HTTPException(
+            status_code=400,
+            detail="Rider already exists"
+        )
+
+    rider = models.Rider(
+        name=data.name,
+        email=data.email,
+        password=hash_password(data.password),
+        capacity=data.capacity
     )
 
-    db.add(new_rider)
+    db.add(rider)
     db.commit()
-    db.refresh(new_rider)
+    db.refresh(rider)
 
-    return new_rider
+    return rider
 
 
-# Get Riders
+@app.post(
+    "/api/riders/login",
+    response_model=TokenResponse
+)
+def login_rider(
+    data: RiderLogin,
+    db: Session = Depends(get_db)
+):
+    return authenticate_user(
+        db,
+        data.email,
+        data.password,
+        models.Rider,
+        "rider"
+    )
+
+
 @app.get(
     "/api/riders",
     response_model=list[RiderResponse]
 )
-def get_riders(
+def list_riders(
+    current_user=Depends(require_role("admin")),
     db: Session = Depends(get_db)
 ):
     return db.query(models.Rider).all()
 
 
-# Create Order
+# --------------------------------------------------
+# RIDER LOCATION
+# --------------------------------------------------
+
+@app.post("/api/riders/{rider_id}/location")
+def update_rider_location(
+    rider_id: int,
+    data: RiderLocationUpdate,
+    current_user=Depends(require_role("rider", "admin")),
+    db: Session = Depends(get_db)
+):
+    if (
+        current_user["role"] == "rider"
+        and current_user["id"] != rider_id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="You can only update your own location"
+        )
+
+    rider = db.query(models.Rider).filter(
+        models.Rider.id == rider_id
+    ).first()
+
+    if not rider:
+        raise HTTPException(404, "Rider not found")
+
+    rider.latitude = data.latitude
+    rider.longitude = data.longitude
+    rider.last_location_update = utc_now()
+
+    db.commit()
+
+    # Automatically retry all READY orders after rider location update.
+    created_offer_ids = retry_ready_orders(db, rider=rider)
+
+    return {
+        "message": "Rider location updated",
+        "rider_id": rider.id,
+        "latitude": rider.latitude,
+        "longitude": rider.longitude,
+        "created_offer_ids": created_offer_ids
+    }
+
+# --------------------------------------------------
+# RIDER DISPATCH SYSTEM
+# --------------------------------------------------
+
+def create_rider_offer(db, order):
+    now = utc_now()
+
+    # Existing pending offer means no duplicate dispatch.
+    existing_offer = db.query(models.RiderOffer).filter(
+        models.RiderOffer.order_id == order.id,
+        models.RiderOffer.status == "PENDING",
+        models.RiderOffer.expires_at > now
+    ).first()
+
+    if existing_offer:
+        return existing_offer
+
+    # Expire old pending offers.
+    old_offers = db.query(models.RiderOffer).filter(
+        models.RiderOffer.order_id == order.id,
+        models.RiderOffer.status == "PENDING"
+    ).all()
+
+    for old_offer in old_offers:
+        old_offer.status = "EXPIRED"
+
+    db.flush()
+
+    # This demo uses Patna as the dispatch reference point.
+    # Restaurant coordinates are not currently stored in the model.
+    restaurant_lat = 25.5941
+    restaurant_lon = 85.1376
+
+    riders = db.query(models.Rider).filter(
+        models.Rider.latitude.isnot(None),
+        models.Rider.longitude.isnot(None),
+        models.Rider.last_location_update.isnot(None)
+    ).all()
+
+    available_riders = []
+
+    for rider in riders:
+        if not rider.last_location_update:
+            continue
+
+        age = (now - rider.last_location_update).total_seconds()
+
+        if age > 60:
+            continue
+
+        active_orders = db.query(models.Order).filter(
+            models.Order.rider_id == rider.id,
+            models.Order.status.in_([
+                "ACCEPTED",
+                "READY",
+                "PICKED_UP"
+            ])
+        ).count()
+
+        pending_offers = db.query(models.RiderOffer).filter(
+            models.RiderOffer.rider_id == rider.id,
+            models.RiderOffer.status == "PENDING",
+            models.RiderOffer.expires_at > now
+        ).count()
+
+        capacity = rider.capacity or 2
+
+        if active_orders + pending_offers >= capacity:
+            continue
+
+        distance = calculate_distance(
+            restaurant_lat,
+            restaurant_lon,
+            rider.latitude,
+            rider.longitude
+        )
+
+        available_riders.append((distance, rider))
+
+    if not available_riders:
+        return None
+
+    available_riders.sort(key=lambda item: item[0])
+
+    nearest_rider = available_riders[0][1]
+
+    offer = models.RiderOffer(
+        order_id=order.id,
+        rider_id=nearest_rider.id,
+        status="PENDING",
+        created_at=now,
+        expires_at=now + timedelta(seconds=30)
+    )
+
+    db.add(offer)
+    db.commit()
+    db.refresh(offer)
+
+    return offer
+
+
+def auto_assign_order(db, order):
+    if order.status != "READY":
+        return None
+
+    if order.rider_id is not None:
+        return None
+
+    return create_rider_offer(db, order)
+
+
+def retry_ready_orders(db, rider=None):
+    ready_orders = db.query(models.Order).filter(
+        models.Order.status == "READY",
+        models.Order.rider_id.is_(None)
+    ).order_by(models.Order.id.desc()).all()
+
+    created = []
+
+    for order in ready_orders:
+        # Skip orders that already have an active pending offer.
+        pending_offer = db.query(models.RiderOffer).filter(
+            models.RiderOffer.order_id == order.id,
+            models.RiderOffer.status == "PENDING"
+        ).first()
+
+        if pending_offer:
+            continue
+
+        offer = auto_assign_order(db, order)
+
+        if offer:
+            created.append(offer.id)
+
+    return created
+
+
+# --------------------------------------------------
+# ORDER CREATION
+# --------------------------------------------------
+
 @app.post(
     "/api/orders",
     response_model=OrderResponse
 )
 def create_order(
-    order: OrderCreate,
+    data: OrderCreate,
     idempotency_key: str = Header(
-        ...,
+        None,
         alias="Idempotency-Key"
     ),
+    current_user=Depends(require_role("customer")),
     db: Session = Depends(get_db)
 ):
-    if not idempotency_key.strip():
+    if not idempotency_key:
         raise HTTPException(
             status_code=400,
-            detail="Idempotency-Key cannot be empty"
+            detail="Idempotency-Key header is required"
         )
 
-    existing_order = db.query(models.Order).filter(
+    existing = db.query(models.Order).filter(
         models.Order.idempotency_key == idempotency_key
     ).first()
 
-    if existing_order:
-        return existing_order
+    if existing:
+        if existing.customer_id != current_user["id"]:
+            raise HTTPException(
+                status_code=409,
+                detail="Idempotency key already used"
+            )
 
-    customer = db.query(models.Customer).filter(
-        models.Customer.id == order.customer_id
-    ).first()
+        return existing
 
-    if not customer:
+    if data.customer_id != current_user["id"]:
         raise HTTPException(
-            status_code=404,
-            detail="Customer not found"
+            status_code=403,
+            detail="You can only create orders for yourself"
         )
 
     restaurant = db.query(models.Restaurant).filter(
-        models.Restaurant.id == order.restaurant_id
+        models.Restaurant.id == data.restaurant_id
     ).first()
 
     if not restaurant:
-        raise HTTPException(
-            status_code=404,
-            detail="Restaurant not found"
-        )
+        raise HTTPException(404, "Restaurant not found")
 
-    new_order = models.Order(
-        customer_id=order.customer_id,
-        restaurant_id=order.restaurant_id,
-        total=order.total,
+    order = models.Order(
+        customer_id=current_user["id"],
+        restaurant_id=data.restaurant_id,
+        total=data.total,
         status="PLACED",
         idempotency_key=idempotency_key
     )
 
-    db.add(new_order)
+    db.add(order)
+    db.commit()
+    db.refresh(order)
 
-    try:
-        db.commit()
-        db.refresh(new_order)
-
-    except Exception:
-        db.rollback()
-
-        existing_order = db.query(models.Order).filter(
-            models.Order.idempotency_key == idempotency_key
-        ).first()
-
-        if existing_order:
-            return existing_order
-
-        raise HTTPException(
-            status_code=409,
-            detail="Could not create order"
-        )
-
-    return new_order
+    return order
 
 
-# Get Order
+# --------------------------------------------------
+# GET ORDER
+# --------------------------------------------------
+
 @app.get(
     "/api/orders/{order_id}",
     response_model=OrderResponse
 )
 def get_order(
     order_id: int,
+    current_user=Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     order = db.query(models.Order).filter(
@@ -337,165 +741,24 @@ def get_order(
     ).first()
 
     if not order:
-        raise HTTPException(
-            status_code=404,
-            detail="Order not found"
-        )
+        raise HTTPException(404, "Order not found")
+
+    check_order_access(order, current_user)
 
     return order
 
 
-# Manual Rider Assignment
-@app.post(
-    "/api/orders/{order_id}/assign-rider/{rider_id}"
-)
-def assign_rider_to_order(
-    order_id: int,
-    rider_id: int,
-    db: Session = Depends(get_db)
-):
-    order = db.query(models.Order).filter(
-        models.Order.id == order_id
-    ).first()
+# --------------------------------------------------
+# ORDER STATUS
+# --------------------------------------------------
 
-    if not order:
-        raise HTTPException(
-            status_code=404,
-            detail="Order not found"
-        )
-
-    rider = db.query(models.Rider).filter(
-        models.Rider.id == rider_id
-    ).first()
-
-    if not rider:
-        raise HTTPException(
-            status_code=404,
-            detail="Rider not found"
-        )
-
-    if order.status not in ["PLACED", "ACCEPTED"]:
-        raise HTTPException(
-            status_code=409,
-            detail="Rider cannot be assigned at this order status"
-        )
-
-    if order.rider_id is not None:
-        raise HTTPException(
-            status_code=409,
-            detail="A rider is already assigned to this order"
-        )
-
-    order.rider_id = rider.id
-
-    db.commit()
-    db.refresh(order)
-
-    return {
-        "message": "Rider assigned successfully",
-        "order_id": order.id,
-        "rider_id": rider.id,
-        "rider_name": rider.name,
-        "order_status": order.status
-    }
-
-
-# Automatic Rider Assignment
-@app.post(
-    "/api/orders/{order_id}/auto-assign-rider"
-)
-def auto_assign_rider(
-    order_id: int,
-    db: Session = Depends(get_db)
-):
-    order = db.query(models.Order).filter(
-        models.Order.id == order_id
-    ).first()
-
-    if not order:
-        raise HTTPException(
-            status_code=404,
-            detail="Order not found"
-        )
-
-    if order.status not in ["PLACED", "ACCEPTED"]:
-        raise HTTPException(
-            status_code=409,
-            detail="Order is not available for rider assignment"
-        )
-
-    if order.rider_id is not None:
-        raise HTTPException(
-            status_code=409,
-            detail="A rider is already assigned to this order"
-        )
-
-    riders = db.query(models.Rider).all()
-
-    available_riders = []
-
-    active_statuses = [
-        "PLACED",
-        "ACCEPTED",
-        "READY",
-        "PICKED_UP"
-    ]
-
-    for rider in riders:
-
-        if calculate_rider_status(rider) != "ONLINE":
-            continue
-
-        if rider.latitude is None or rider.longitude is None:
-            continue
-
-        active_orders = db.query(models.Order).filter(
-            models.Order.rider_id == rider.id,
-            models.Order.status.in_(active_statuses)
-        ).count()
-
-        if active_orders >= (rider.capacity or 0):
-            continue
-
-        available_riders.append(
-            (rider, active_orders)
-        )
-
-    if not available_riders:
-        raise HTTPException(
-            status_code=409,
-            detail="No available online riders found"
-        )
-
-    selected_rider, active_count = min(
-        available_riders,
-        key=lambda item: item[1]
-    )
-
-    order.rider_id = selected_rider.id
-
-    db.commit()
-    db.refresh(order)
-
-    return {
-        "message": "Rider automatically assigned successfully",
-        "order_id": order.id,
-        "rider_id": selected_rider.id,
-        "rider_name": selected_rider.name,
-        "active_orders_before_assignment": active_count,
-        "rider_capacity": selected_rider.capacity,
-        "order_status": order.status
-    }
-
-
-# Update Order Status
-@app.post(
-    "/api/orders/{order_id}/status",
-    response_model=OrderResponse
-)
+@app.post("/api/orders/{order_id}/status")
 def update_order_status(
     order_id: int,
     data: OrderStatusUpdate,
+    current_user=Depends(
+        require_role("restaurant", "rider", "admin")
+    ),
     db: Session = Depends(get_db)
 ):
     order = db.query(models.Order).filter(
@@ -503,141 +766,247 @@ def update_order_status(
     ).first()
 
     if not order:
+        raise HTTPException(404, "Order not found")
+
+    role = current_user["role"]
+    user_id = current_user["id"]
+    new_status = data.status
+
+    if role == "restaurant":
+        if order.restaurant_id != user_id:
+            raise HTTPException(
+                403,
+                "You cannot update this order"
+            )
+
+        allowed_statuses = [
+            "ACCEPTED",
+            "READY",
+            "CANCELLED"
+        ]
+
+    elif role == "rider":
+        if order.rider_id != user_id:
+            raise HTTPException(
+                403,
+                "You can only update your assigned orders"
+            )
+
+        allowed_statuses = [
+            "PICKED_UP",
+            "DELIVERED"
+        ]
+
+    else:
+        allowed_statuses = [
+            "ACCEPTED",
+            "READY",
+            "PICKED_UP",
+            "DELIVERED",
+            "CANCELLED"
+        ]
+
+    if new_status not in allowed_statuses:
         raise HTTPException(
-            status_code=404,
-            detail="Order not found"
+            403,
+            "You are not allowed to set this status"
         )
 
     allowed_transitions = {
         "PLACED": ["ACCEPTED", "CANCELLED"],
         "ACCEPTED": ["READY", "CANCELLED"],
-        "READY": ["PICKED_UP"],
+        "READY": ["PICKED_UP", "CANCELLED"],
         "PICKED_UP": ["DELIVERED"],
         "DELIVERED": [],
         "CANCELLED": []
     }
 
-    if data.status not in allowed_transitions.get(
-        order.status,
-        []
+    if new_status not in allowed_transitions.get(
+        order.status, []
     ):
         raise HTTPException(
-            status_code=409,
-            detail=f"Cannot change status from {order.status} to {data.status}"
+            400,
+            f"Invalid status transition: {order.status} to {new_status}"
         )
 
-    order.status = data.status
+    if new_status == "PICKED_UP" and order.rider_id is None:
+        raise HTTPException(
+            400,
+            "Order has not been assigned to a rider"
+        )
+
+    order.status = new_status
 
     db.commit()
     db.refresh(order)
 
-    return order
+    offer = None
+
+    if new_status == "READY":
+        offer = auto_assign_order(db, order)
+
+    return {
+        "message": "Order status updated successfully",
+        "order_id": order.id,
+        "status": order.status,
+        "offer_id": offer.id if offer else None
+    }
 
 
-# Update Rider Location
-@app.post(
-    "/api/riders/{rider_id}/location"
-)
-def update_rider_location(
+# --------------------------------------------------
+# GET RIDER OFFERS
+# --------------------------------------------------
+
+@app.get("/api/riders/{rider_id}/offers")
+def get_rider_offers(
     rider_id: int,
-    data: RiderLocationUpdate,
+    current_user=Depends(require_role("rider", "admin")),
     db: Session = Depends(get_db)
 ):
+    if (
+        current_user["role"] == "rider"
+        and current_user["id"] != rider_id
+    ):
+        raise HTTPException(403, "Permission denied")
+
+    now = utc_now()
+
+    offers = db.query(models.RiderOffer).filter(
+        models.RiderOffer.rider_id == rider_id,
+        models.RiderOffer.status == "PENDING",
+        models.RiderOffer.expires_at > now
+    ).all()
+
+    return {
+        "offers": [
+            {
+                "offer_id": offer.id,
+                "order_id": offer.order_id
+            }
+            for offer in offers
+        ]
+    }
+
+
+# --------------------------------------------------
+# ACCEPT RIDER OFFER
+# --------------------------------------------------
+
+@app.post(
+    "/api/riders/{rider_id}/offers/{offer_id}/accept"
+)
+def accept_rider_offer(
+    rider_id: int,
+    offer_id: int,
+    current_user=Depends(require_role("rider", "admin")),
+    db: Session = Depends(get_db)
+):
+    if (
+        current_user["role"] == "rider"
+        and current_user["id"] != rider_id
+    ):
+        raise HTTPException(
+            403,
+            "You can only accept your own offers"
+        )
+
+    offer = db.query(models.RiderOffer).filter(
+        models.RiderOffer.id == offer_id,
+        models.RiderOffer.rider_id == rider_id
+    ).first()
+
+    if not offer:
+        raise HTTPException(404, "Offer not found")
+
+    now = utc_now()
+
+    if offer.status != "PENDING":
+        raise HTTPException(
+            400,
+            "Offer is no longer available"
+        )
+
+    if offer.expires_at <= now:
+        offer.status = "EXPIRED"
+        db.commit()
+
+        raise HTTPException(
+            400,
+            "Offer has expired"
+        )
+
+    order = db.query(models.Order).filter(
+        models.Order.id == offer.order_id
+    ).with_for_update().first()
+
+    if not order:
+        raise HTTPException(404, "Order not found")
+
+    if order.status != "READY" or order.rider_id is not None:
+        offer.status = "CANCELLED"
+        db.commit()
+
+        raise HTTPException(
+            409,
+            "Order is no longer available"
+        )
+
     rider = db.query(models.Rider).filter(
         models.Rider.id == rider_id
     ).first()
 
     if not rider:
+        raise HTTPException(404, "Rider not found")
+
+    active_orders = db.query(models.Order).filter(
+        models.Order.rider_id == rider_id,
+        models.Order.status.in_([
+            "ACCEPTED",
+            "READY",
+            "PICKED_UP"
+        ])
+    ).count()
+
+    capacity = rider.capacity or 2
+
+    if active_orders >= capacity:
         raise HTTPException(
-            status_code=404,
-            detail="Rider not found"
+            400,
+            "Rider capacity is full"
         )
 
-    rider.latitude = data.latitude
-    rider.longitude = data.longitude
-    rider.last_location_update = datetime.now(timezone.utc)
+    order.rider_id = rider_id
+
+    offer.status = "ACCEPTED"
+    offer.accepted_at = now
+
+    other_offers = db.query(models.RiderOffer).filter(
+        models.RiderOffer.order_id == order.id,
+        models.RiderOffer.id != offer.id,
+        models.RiderOffer.status == "PENDING"
+    ).all()
+
+    for other_offer in other_offers:
+        other_offer.status = "CANCELLED"
 
     db.commit()
-    db.refresh(rider)
 
     return {
-        "message": "Rider location updated successfully",
-        "rider_id": rider.id,
-        "latitude": rider.latitude,
-        "longitude": rider.longitude,
-        "last_location_update": (
-            rider.last_location_update.isoformat()
-            if rider.last_location_update else None
-        )
+        "message": "Rider assigned successfully",
+        "order_id": order.id,
+        "rider_id": rider_id,
+        "status": order.status
     }
 
 
-# Check Rider Online / Offline Status
-@app.get(
-    "/api/riders/{rider_id}/status"
-)
-def get_rider_status(
-    rider_id: int,
-    db: Session = Depends(get_db)
-):
-    rider = db.query(models.Rider).filter(
-        models.Rider.id == rider_id
-    ).first()
+# --------------------------------------------------
+# CUSTOMER ORDER TRACKING (SSE)
+# --------------------------------------------------
 
-    if not rider:
-        raise HTTPException(
-            status_code=404,
-            detail="Rider not found"
-        )
-
-    return {
-        "rider_id": rider.id,
-        "name": rider.name,
-        "status": calculate_rider_status(rider),
-        "last_location_update": (
-            rider.last_location_update.isoformat()
-            if rider.last_location_update else None
-        )
-    }
-
-
-# Live Rider Tracking
-@app.get(
-    "/api/riders/{rider_id}/track"
-)
-def track_rider(
-    rider_id: int,
-    db: Session = Depends(get_db)
-):
-    rider = db.query(models.Rider).filter(
-        models.Rider.id == rider_id
-    ).first()
-
-    if not rider:
-        raise HTTPException(
-            status_code=404,
-            detail="Rider not found"
-        )
-
-    return {
-        "rider_id": rider.id,
-        "name": rider.name,
-        "latitude": rider.latitude,
-        "longitude": rider.longitude,
-        "status": calculate_rider_status(rider),
-        "last_location_update": (
-            rider.last_location_update.isoformat()
-            if rider.last_location_update else None
-        )
-    }
-
-
-# Order-wise Rider Tracking
-@app.get(
-    "/api/orders/{order_id}/track"
-)
-def track_order(
+@app.get("/api/orders/{order_id}/track")
+async def track_order(
     order_id: int,
+    current_user=Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     order = db.query(models.Order).filter(
@@ -645,39 +1014,340 @@ def track_order(
     ).first()
 
     if not order:
-        raise HTTPException(
-            status_code=404,
-            detail="Order not found"
+        raise HTTPException(404, "Order not found")
+
+    check_order_access(order, current_user)
+
+    async def event_stream():
+        for _ in range(60):
+            current_order = db.query(models.Order).filter(
+                models.Order.id == order_id
+            ).first()
+
+            if not current_order:
+                break
+
+            tracking_data = {
+                "order_id": current_order.id,
+                "status": current_order.status,
+                "rider_id": current_order.rider_id
+            }
+
+            if current_order.rider_id:
+                rider = db.query(models.Rider).filter(
+                    models.Rider.id == current_order.rider_id
+                ).first()
+
+                if rider:
+                    tracking_data["rider_location"] = {
+                        "latitude": rider.latitude,
+                        "longitude": rider.longitude
+                    }
+
+            yield (
+                "event: order_update\n"
+                f"data: {json.dumps(tracking_data)}\n\n"
+            )
+
+            if current_order.status in [
+                "DELIVERED",
+                "CANCELLED"
+            ]:
+                break
+
+            await asyncio.sleep(5)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive"
+        }
+    )
+
+
+
+# --------------------------------------------------
+# PAYMENT WEBHOOK - SECURE VERSION
+# --------------------------------------------------
+
+@app.post("/api/payments/webhook")
+async def payment_webhook(
+    request: Request,
+    x_signature: str = Header(None, alias="X-Signature"),
+    db: Session = Depends(get_db)
+):
+    raw_body = await request.body()
+
+    if not x_signature:
+        raise HTTPException(401, "Payment signature missing")
+
+    try:
+        parts = dict(
+            item.strip().split("=", 1)
+            for item in x_signature.split(",")
         )
 
-    if order.rider_id is None:
-        raise HTTPException(
-            status_code=404,
-            detail="No rider assigned to this order"
-        )
+        timestamp = parts["t"]
+        signature = parts["v1"]
+        timestamp_int = int(timestamp)
 
-    rider = db.query(models.Rider).filter(
-        models.Rider.id == order.rider_id
+    except (ValueError, KeyError):
+        raise HTTPException(401, "Invalid payment signature format")
+
+    # 5-minute timestamp validation
+    current_timestamp = int(time.time())
+
+    if abs(current_timestamp - timestamp_int) > 300:
+        raise HTTPException(401, "Webhook timestamp expired")
+
+    # Verify HMAC signature
+    expected_signature = hmac.new(
+        PAYMENT_WEBHOOK_SECRET.encode(),
+        f"{timestamp}.{raw_body.decode('utf-8')}".encode(),
+        hashlib.sha256
+    ).hexdigest()
+
+    if not hmac.compare_digest(expected_signature, signature):
+        raise HTTPException(401, "Invalid payment signature")
+
+    # Validate payload
+    try:
+        data = PaymentWebhookRequest.model_validate_json(raw_body)
+    except Exception:
+        raise HTTPException(400, "Invalid webhook payload")
+
+    # Ignore other payment events
+    if data.type != "payment.succeeded":
+        return {
+            "message": "Event ignored",
+            "event_id": data.id
+        }
+
+    # Check duplicate event
+    existing = db.query(models.PaymentEvent).filter(
+        models.PaymentEvent.event_id == data.id
     ).first()
 
-    if not rider:
+    if existing:
+        return {
+            "message": "Payment event already processed",
+            "event_id": data.id
+        }
+
+    # Check order
+    order = db.query(models.Order).filter(
+        models.Order.id == data.data.order_id
+    ).first()
+
+    if not order:
+        raise HTTPException(404, "Order not found")
+
+    # Check payment amount
+    if abs(order.total - data.data.amount) > 0.01:
         raise HTTPException(
-            status_code=404,
-            detail="Assigned rider not found"
+            400,
+            "Payment amount does not match order total"
+        )
+
+    # Check if order is already paid
+    successful_payment = db.query(models.PaymentEvent).filter(
+        models.PaymentEvent.order_id == order.id,
+        models.PaymentEvent.status == "SUCCESS"
+    ).first()
+
+    if successful_payment:
+        return {
+            "message": "Order already paid",
+            "order_id": order.id
+        }
+
+    # Create payment event
+    payment = models.PaymentEvent(
+        event_id=data.id,
+        order_id=order.id,
+        amount=data.data.amount,
+        status="SUCCESS",
+        created_at=utc_now()
+    )
+
+    db.add(payment)
+
+    try:
+        db.commit()
+
+    except IntegrityError:
+        db.rollback()
+
+        existing = db.query(models.PaymentEvent).filter(
+            models.PaymentEvent.event_id == data.id
+        ).first()
+
+        if existing:
+            return {
+                "message": "Payment event already processed",
+                "event_id": data.id
+            }
+
+        raise HTTPException(
+            409,
+            "Payment transaction conflict"
         )
 
     return {
+        "message": "Payment processed successfully",
+        "event_id": data.id,
         "order_id": order.id,
-        "order_status": order.status,
-        "rider": {
-            "rider_id": rider.id,
-            "name": rider.name,
-            "status": calculate_rider_status(rider),
-            "latitude": rider.latitude,
-            "longitude": rider.longitude,
-            "last_location_update": (
-                rider.last_location_update.isoformat()
-                if rider.last_location_update else None
+        "amount": data.data.amount
+    }
+
+# --------------------------------------------------
+# EVALUATION ACTORS
+# --------------------------------------------------
+
+@app.post("/api/eval/actors")
+def create_eval_actors(
+    data: dict,
+    db: Session = Depends(get_db)
+):
+    if not ENABLE_EVAL_HOOKS:
+        raise HTTPException(
+            404,
+            "Evaluation hooks are disabled"
+        )
+
+    riders_count = int(data.get("riders", 0))
+    restaurants_count = int(data.get("restaurants", 0))
+    customers_count = int(data.get("customers", 0))
+
+    if (
+        min(riders_count, restaurants_count, customers_count) < 0
+        or max(riders_count, restaurants_count, customers_count) > 100
+    ):
+        raise HTTPException(
+            400,
+            "Invalid actor count"
+        )
+
+    near = data.get("near", {})
+    latitude = float(near.get("lat", 25.5941))
+    longitude = float(near.get("lng", 85.1376))
+
+    capacity = int(data.get("rider_capacity", 2))
+
+    if not 1 <= capacity <= 10:
+        raise HTTPException(400, "Invalid rider capacity")
+
+    result = {
+        "customers": [],
+        "restaurants": [],
+        "riders": []
+    }
+
+    suffix = hashlib.sha256(
+        os.urandom(16)
+    ).hexdigest()[:12]
+
+    for i in range(customers_count):
+        email = f"eval_customer_{suffix}_{i}@tomatolive.test"
+
+        customer = models.Customer(
+            name=f"Evaluation Customer {i + 1}",
+            email=email,
+            password=hash_password("EvalPassword123")
+        )
+
+        db.add(customer)
+        db.flush()
+
+        result["customers"].append({
+            "id": customer.id,
+            "email": email,
+            "token": create_access_token(
+                customer.id,
+                "customer"
             )
-        }
+        })
+
+    for i in range(restaurants_count):
+        email = f"eval_restaurant_{suffix}_{i}@tomatolive.test"
+
+        restaurant = models.Restaurant(
+            name=f"Evaluation Restaurant {i + 1}",
+            email=email,
+            password=hash_password("EvalPassword123")
+        )
+
+        db.add(restaurant)
+        db.flush()
+
+        result["restaurants"].append({
+            "id": restaurant.id,
+            "email": email,
+            "token": create_access_token(
+                restaurant.id,
+                "restaurant"
+            )
+        })
+
+    for i in range(riders_count):
+        email = f"eval_rider_{suffix}_{i}@tomatolive.test"
+
+        rider = models.Rider(
+            name=f"Evaluation Rider {i + 1}",
+            email=email,
+            password=hash_password("EvalPassword123"),
+            latitude=latitude,
+            longitude=longitude,
+            capacity=capacity,
+            last_location_update=utc_now()
+        )
+
+        db.add(rider)
+        db.flush()
+
+        result["riders"].append({
+            "id": rider.id,
+            "email": email,
+            "token": create_access_token(
+                rider.id,
+                "rider"
+            )
+        })
+
+    db.commit()
+
+    return result
+
+
+# --------------------------------------------------
+# ADMIN LOGIN
+# --------------------------------------------------
+
+@app.post("/api/admin/login")
+def login_admin(
+    data: AdminLogin
+):
+    if not ADMIN_PASSWORD:
+        raise HTTPException(
+            503,
+            "Admin password is not configured"
+        )
+
+    if (
+        data.email != ADMIN_EMAIL
+        or data.password != ADMIN_PASSWORD
+    ):
+        raise HTTPException(
+            401,
+            "Invalid admin credentials"
+        )
+
+    return {
+        "access_token": create_access_token(
+            "admin",
+            "admin"
+        ),
+        "token_type": "bearer"
     }

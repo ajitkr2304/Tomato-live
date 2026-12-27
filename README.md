@@ -1,25 +1,20 @@
+# Tomato Live – Order Dispatch & Live Tracking Backend
 
-# Tomato Live 🍅
-
-### Food Order Dispatch and Live Tracking Backend
-
-Tomato Live is a backend application built using FastAPI and Python. It helps manage food orders, riders, restaurants, automatic rider assignment, and order tracking.
+Tomato Live is a backend application built using FastAPI and SQLAlchemy. It manages food orders, rider assignment, live rider tracking, and payment webhook processing.
 
 ## Features
 
-- Customer registration and login
-- JWT-based customer authentication
-- Restaurant management
-- Rider management
-- Food order creation
-- Idempotent order creation using Idempotency-Key
-- Manual rider assignment
-- Automatic rider assignment
-- Order status management
-- Rider location updates
-- Rider online/offline status
-- Order-wise rider tracking
-- REST API documentation using Swagger
+- Customer, restaurant, and rider registration and login.
+- JWT-based authentication.
+- Order creation with Idempotency-Key support.
+- Order status management.
+- Rider location updates.
+- Rider dispatch offers and acceptance.
+- Rider capacity management.
+- Live order tracking using Server-Sent Events (SSE).
+- Secure payment webhook verification using HMAC-SHA256.
+- Duplicate payment event protection.
+- Interactive API documentation using Swagger UI.
 
 ## Technology Stack
 
@@ -28,72 +23,66 @@ Tomato Live is a backend application built using FastAPI and Python. It helps ma
 - SQLAlchemy
 - SQLite
 - JWT Authentication
-- Passlib
-- Uvicorn
+- Pydantic
+- HMAC-SHA256
+- Server-Sent Events (SSE)
 
 ## Project Structure
-
-```text
-Tomato Live/
+Tomato-live/
 │
 ├── app/
 │   ├── __init__.py
-│   ├── database.py
 │   ├── main.py
+│   ├── database.py
 │   ├── models.py
 │   └── schemas.py
 │
 ├── requirements.txt
-├── .gitignore
-└── README.md
-```
+├── README.md
+└── ARCHITECTURE.md
 
-## Installation and Setup
+## Installation
 
-### 1. Clone the repository
+Clone the repository:
 
-```bash
 git clone https://github.com/ajitkr2304/Tomato-live.git
 cd Tomato-live
-```
 
-### 2. Create a virtual environment
+Create and activate a virtual environment:
 
-```bash
 python -m venv venv
-```
 
-### 3. Activate virtual environment
 
 Windows:
 
-```powershell
-.\venv\Scripts\activate
-```
 
-### 4. Install dependencies
+.\venv\Scripts\Activate.ps1
 
-```bash
+Install dependencies:
+
 pip install -r requirements.txt
-```
 
-### 5. Configure JWT Secret
+## Environment Variables
 
-PowerShell:
+Configure the following environment variables before running the application:
 
-```powershell
-$env:SECRET_KEY="replace_with_a_long_random_secret"
-```
+SECRET_KEY=your-secure-secret-key
+PAYMENT_WEBHOOK_SECRET=your-payment-webhook-secret
+ENABLE_EVAL_HOOKS=false
 
-### 6. Run the application
+Use secure secrets in production. Do not commit real secrets to GitHub.
 
-```bash
+## Run the Application
+
 uvicorn app.main:app --reload
-```
 
-## API Documentation
+Application URL:
 
-After starting the server, open:
+
+http://127.0.0.1:8000
+
+
+Swagger API documentation:
 
 http://127.0.0.1:8000/docs
 
@@ -101,29 +90,42 @@ http://127.0.0.1:8000/docs
 
 | Method | Endpoint | Description |
 |---|---|---|
-| POST | /api/customers/register | Register customer |
-| POST | /api/customers/login | Customer login |
-| POST | /api/restaurants | Create restaurant |
-| GET | /api/restaurants | List restaurants |
-| POST | /api/riders | Create rider |
-| GET | /api/riders | List riders |
-| POST | /api/orders | Create order |
-| GET | /api/orders/{order_id} | Get order |
-| POST | /api/orders/{order_id}/auto-assign-rider | Automatic rider assignment |
-| POST | /api/orders/{order_id}/status | Update order status |
-| POST | /api/riders/{rider_id}/location | Update rider location |
-| GET | /api/orders/{order_id}/track | Track order |
+| POST | /api/orders | Create an order |
+| GET | /api/orders/{id} | Get order details |
+| POST | /api/orders/{id}/status | Update order status |
+| POST | /api/riders/{id}/location | Update rider location |
+| POST | /api/riders/{id}/offers/{offerId}/accept | Accept rider offer |
+| GET | /api/orders/{id}/track | Track order |
+| POST | /api/payments/webhook | Process payment webhook |
+
+Authentication may be required for protected endpoints.
 
 ## Order Lifecycle
 
 PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED
 
-## Project Objective
+Orders can also be cancelled where permitted by the application rules.
 
-The objective of Tomato Live is to develop a backend system for food delivery operations with order management, rider allocation, and delivery tracking.
+## Payment Security
 
-## Developer
+The payment webhook uses HMAC-SHA256 signature verification and timestamp validation. It also prevents duplicate payment events and duplicate successful payments for an order.
 
-Ajit Kumar
+## Live Tracking
+
+The application supports Server-Sent Events (SSE) to provide order tracking updates, including order status, rider ID, and rider location.
+
+## Deployment
+
+A deployed version has previously been hosted on Render:
+
+https://tomato-live-31mz.onrender.com
+
+## Author
+
+**Ajit Kumar**
 
 GitHub: https://github.com/ajitkr2304
+
+## Project Purpose
+
+This project demonstrates backend development concepts including REST APIs, authentication, database management, order dispatching, live tracking, and secure payment processing.
