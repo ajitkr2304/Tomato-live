@@ -128,4 +128,8 @@ GitHub: https://github.com/ajitkr2304
 
 ## Project Purpose
 
-This project demonstrates backend development concepts including REST APIs, authentication, database management, order dispatching, live tracking, and secure payment processing.
+TTomato Live is a FastAPI-based food delivery backend for order management and rider dispatch.
+
+It supports rider assignment, location updates, real-time order tracking using SSE, and secure payment webhook processing.
+
+Built using Python, FastAPI, SQLAlchemy, SQLite, JWT authentication, and HMAC-SHA256.
